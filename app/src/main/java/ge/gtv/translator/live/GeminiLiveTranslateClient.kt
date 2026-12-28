@@ -32,6 +32,10 @@ class GeminiLiveTranslateClient(
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
         private const val MODEL_NAME = "models/gemini-4-live-translate"
         private const val TARGET_LANGUAGE_CODE = "ka"
+        private const val SYSTEM_INSTRUCTION =
+            "Translate into natural, idiomatic, grammatically correct Georgian. " +
+                "Speak with a clear, native Georgian accent and pronunciation—do not carry over the source speaker's foreign accent or phonetics. " +
+                "Use pure Georgian wording and standard Georgian pronunciation without mixing foreign/Cyrillic/Latin fragments."
         private const val INPUT_MIME_TYPE = "audio/pcm;rate=16000"
         private const val MAX_PRE_SETUP_CHUNKS = 30 // ~3.0s at 100ms chunks
         private const val MAX_WS_QUEUE_BYTES = 512L * 1024L
@@ -361,6 +365,13 @@ class GeminiLiveTranslateClient(
                     )
             )
             .put("outputAudioTranscription", JSONObject())
+            .put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", SYSTEM_INSTRUCTION))
+                )
+            )
 
         val root = JSONObject().put("setup", setup)
         webSocket.send(root.toString())
