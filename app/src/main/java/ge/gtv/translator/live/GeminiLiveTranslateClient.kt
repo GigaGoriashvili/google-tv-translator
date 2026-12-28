@@ -1,8 +1,16 @@
 package ge.gtv.translator.live
 
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import ge.gtv.translator.core.LOG_TAG
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -12,9 +20,12 @@ import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
-class GeminiLiveTranslateClient {
+class GeminiLiveTranslateClient(
+    private val scope: CoroutineScope
+) {
 
     companion object {
         private const val ENDPOINT_URL =
@@ -26,6 +37,11 @@ class GeminiLiveTranslateClient {
         private const val MAX_WS_QUEUE_BYTES = 512L * 1024L
         private const val DROP_LOG_INTERVAL_MS = 2_000L
         private const val WS_CLOSE_NORMAL = 1000
+
+        private const val HANDOFF_DRAIN_SILENCE_MS = 1_200L
+        private const val HANDOFF_DRAIN_MIN_WAIT_MS = 800L
+        private const val HANDOFF_DRAIN_MAX_MS = 4_500L
+        private const val HANDOFF_DRAIN_POLL_MS = 200L
     }
 
     interface Listener {
@@ -41,6 +57,13 @@ class GeminiLiveTranslateClient {
         )
     }
 
+    private class SessionSlot(
+        val id: Int,
+        var webSocket: WebSocket? = null,
+        var setupComplete: Boolean = false,
+        var lastAudioRxMs: Long = 0L
+    )
+
     private val okHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -49,10 +72,16 @@ class GeminiLiveTranslateClient {
         .build()
 
     private val lock = Any()
-    private var activeWebSocket: WebSocket? = null
+    private val slotSeq = AtomicInteger(0)
+    private var primarySlot: SessionSlot? = null
+    private var handoffNextSlot: SessionSlot? = null
+    private var drainingSlot: SessionSlot? = null
     private var activeListener: Listener? = null
-    private var setupComplete = false
+    private var lastApiKey: String? = null
     private val preSetupQueue = ArrayDeque<ByteArray>()
+    private val handoffGate = HandoffAudioGate()
+    private var handoffSwitchElapsedMs: Long = 0L
+    private var drainWatcherJob: Job? = null
     private val lastDropLogMs = AtomicLong(0L)
 
     fun connect(
@@ -62,66 +91,26 @@ class GeminiLiveTranslateClient {
     ) {
         closeImmediately("reconnect")
 
+        val slot = SessionSlot(id = slotSeq.incrementAndGet())
         synchronized(lock) {
+            primarySlot = slot
             activeListener = listener
-            setupComplete = false
+            lastApiKey = apiKey
             preSetupQueue.clear()
+            handoffGate.reset()
             for (chunk in preRollChunks) {
                 enqueuePreSetupLocked(chunk)
             }
         }
 
-        val request = Request.Builder()
-            .url(ENDPOINT_URL)
-            .header("x-goog-api-key", apiKey)
-            .build()
-
-        Log.i(LOG_TAG, "Gemini WS connecting (model=$MODEL_NAME, target=$TARGET_LANGUAGE_CODE, preRoll=${preRollChunks.size})")
-
-        val wsListener = object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (!isCurrentSocket(webSocket)) return
-                Log.i(LOG_TAG, "Gemini WS open (http=${response.code}); sending setup")
-                sendSetup(webSocket)
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                if (!isCurrentSocket(webSocket)) return
-                handleServerMessage(webSocket, text)
-            }
-
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (!isCurrentSocket(webSocket)) return
-                handleServerMessage(webSocket, bytes.utf8())
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                if (!isCurrentSocket(webSocket)) return
-                Log.i(LOG_TAG, "Gemini WS closing (code=$code, reason=$reason)")
-                webSocket.close(code, reason)
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                val callback = detachIfCurrent(webSocket) ?: return
-                val isError = code != WS_CLOSE_NORMAL
-                val isAuthOrConfig = isConfigCloseCode(code)
-                Log.i(LOG_TAG, "Gemini WS closed (code=$code, reason=$reason, isError=$isError)")
-                callback.onDisconnected(code, reason, isError, isAuthOrConfig)
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                val callback = detachIfCurrent(webSocket) ?: return
-                val httpCode = response?.code ?: -1
-                val msg = t.message ?: t.javaClass.simpleName
-                val isAuthOrConfig = httpCode == 400 || httpCode == 401 || httpCode == 403 || httpCode == 404
-                Log.e(LOG_TAG, "Gemini WS failure (http=$httpCode, authOrConfig=$isAuthOrConfig): $msg")
-                callback.onDisconnected(httpCode, msg, isError = true, isAuthOrConfigError = isAuthOrConfig)
-            }
-        }
-
-        val ws = okHttpClient.newWebSocket(request, wsListener)
+        val request = buildRequest(apiKey)
+        Log.i(
+            LOG_TAG,
+            "Gemini WS connecting (slot=${slot.id}, model=$MODEL_NAME, target=$TARGET_LANGUAGE_CODE, preRoll=${preRollChunks.size})"
+        )
+        val ws = okHttpClient.newWebSocket(request, createWsListener(slot))
         synchronized(lock) {
-            activeWebSocket = ws
+            slot.webSocket = ws
         }
     }
 
@@ -129,19 +118,20 @@ class GeminiLiveTranslateClient {
         if (pcm16Le.isEmpty()) return
         val ws: WebSocket
         synchronized(lock) {
-            val current = activeWebSocket ?: return
-            if (!setupComplete) {
+            val current = primarySlot ?: return
+            if (!current.setupComplete) {
                 enqueuePreSetupLocked(pcm16Le)
                 return
             }
-            ws = current
+            ws = current.webSocket ?: return
         }
         sendAudioChunkFrame(ws, pcm16Le)
     }
 
     fun sendAudioStreamEnd() {
         val ws = synchronized(lock) {
-            if (!setupComplete) null else activeWebSocket
+            val current = primarySlot
+            if (current == null || !current.setupComplete) null else current.webSocket
         } ?: return
         val payload = JSONObject()
             .put("realtimeInput", JSONObject().put("audioStreamEnd", true))
@@ -150,46 +140,84 @@ class GeminiLiveTranslateClient {
         Log.i(LOG_TAG, "Gemini WS sent audioStreamEnd=true")
     }
 
-    fun closeGracefully(reason: String) {
-        val ws: WebSocket?
+    fun simulateGoAwayForTest(): Boolean {
+        val callback: Listener?
+        val started: Boolean
         synchronized(lock) {
-            ws = activeWebSocket
-            val wasReady = setupComplete
-            activeWebSocket = null
+            val primary = primarySlot
+            if (primary == null || !primary.setupComplete) {
+                return false
+            }
+            callback = activeListener
+            started = startGoAwayHandoffLocked("simulated_goaway")
+        }
+        if (started) {
+            callback?.onGoAway("50s-simulated")
+        }
+        return started
+    }
+
+    fun closeGracefully(reason: String) {
+        val oldPrimary: SessionSlot?
+        val oldNext: SessionSlot?
+        val oldDraining: SessionSlot?
+        val oldWatcher: Job?
+        synchronized(lock) {
+            oldPrimary = primarySlot
+            oldNext = handoffNextSlot
+            oldDraining = drainingSlot
+            oldWatcher = drainWatcherJob
+            primarySlot = null
+            handoffNextSlot = null
+            drainingSlot = null
+            drainWatcherJob = null
             activeListener = null
-            setupComplete = false
+            lastApiKey = null
             preSetupQueue.clear()
-            if (ws != null && wasReady) {
+            handoffGate.reset()
+        }
+        oldWatcher?.cancel()
+        if (oldPrimary?.setupComplete == true) {
+            try {
                 val payload = JSONObject()
                     .put("realtimeInput", JSONObject().put("audioStreamEnd", true))
                     .toString()
-                ws.send(payload)
+                oldPrimary.webSocket?.send(payload)
+            } catch (_: Exception) {
             }
         }
-        if (ws != null) {
-            ws.close(WS_CLOSE_NORMAL, reason.take(120))
+        closeSlotWebSocket(oldPrimary, reason, cancel = false)
+        closeSlotWebSocket(oldNext, reason, cancel = true)
+        closeSlotWebSocket(oldDraining, reason, cancel = true)
+        if (oldPrimary != null || oldNext != null || oldDraining != null) {
             Log.i(LOG_TAG, "Gemini WS closing gracefully ($reason)")
         }
     }
 
     fun closeImmediately(reason: String) {
-        val ws: WebSocket?
+        val oldPrimary: SessionSlot?
+        val oldNext: SessionSlot?
+        val oldDraining: SessionSlot?
+        val oldWatcher: Job?
         synchronized(lock) {
-            ws = activeWebSocket
-            activeWebSocket = null
+            oldPrimary = primarySlot
+            oldNext = handoffNextSlot
+            oldDraining = drainingSlot
+            oldWatcher = drainWatcherJob
+            primarySlot = null
+            handoffNextSlot = null
+            drainingSlot = null
+            drainWatcherJob = null
             activeListener = null
-            setupComplete = false
+            lastApiKey = null
             preSetupQueue.clear()
+            handoffGate.reset()
         }
-        if (ws != null) {
-            try {
-                ws.close(WS_CLOSE_NORMAL, reason.take(120))
-            } catch (_: Exception) {
-            }
-            try {
-                ws.cancel()
-            } catch (_: Exception) {
-            }
+        oldWatcher?.cancel()
+        closeSlotWebSocket(oldPrimary, reason, cancel = true)
+        closeSlotWebSocket(oldNext, reason, cancel = true)
+        closeSlotWebSocket(oldDraining, reason, cancel = true)
+        if (oldPrimary != null || oldNext != null || oldDraining != null) {
             Log.i(LOG_TAG, "Gemini WS closed immediately ($reason)")
         }
     }
@@ -198,6 +226,124 @@ class GeminiLiveTranslateClient {
         closeImmediately("shutdown")
         okHttpClient.dispatcher.executorService.shutdown()
         okHttpClient.connectionPool.evictAll()
+    }
+
+    private fun buildRequest(apiKey: String): Request {
+        return Request.Builder()
+            .url(ENDPOINT_URL)
+            .header("x-goog-api-key", apiKey)
+            .build()
+    }
+
+    private fun createWsListener(slot: SessionSlot): WebSocketListener {
+        return object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (!isTrackedSlot(slot)) return
+                Log.i(LOG_TAG, "Gemini WS open (slot=${slot.id}, http=${response.code}); sending setup")
+                sendSetup(webSocket)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (!isTrackedSlot(slot)) return
+                handleServerMessage(slot, text)
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (!isTrackedSlot(slot)) return
+                handleServerMessage(slot, bytes.utf8())
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (!isTrackedSlot(slot)) return
+                Log.i(LOG_TAG, "Gemini WS closing (slot=${slot.id}, code=$code, reason=$reason)")
+                webSocket.close(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                handleSocketTerminated(slot, code, reason, isError = code != WS_CLOSE_NORMAL, isAuthOrConfig = isConfigCloseCode(code))
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val httpCode = response?.code ?: -1
+                val msg = t.message ?: t.javaClass.simpleName
+                val isAuthOrConfig = httpCode == 400 || httpCode == 401 || httpCode == 403 || httpCode == 404
+                Log.e(LOG_TAG, "Gemini WS failure (slot=${slot.id}, http=$httpCode, authOrConfig=$isAuthOrConfig): $msg")
+                handleSocketTerminated(slot, httpCode, msg, isError = true, isAuthOrConfig = isAuthOrConfig)
+            }
+        }
+    }
+
+    private fun handleSocketTerminated(
+        slot: SessionSlot,
+        code: Int,
+        reason: String,
+        isError: Boolean,
+        isAuthOrConfig: Boolean
+    ) {
+        var isDrainingSlot = false
+        var isNextSlot = false
+        var primaryCallback: Listener? = null
+        var auxNext: SessionSlot? = null
+        var auxDraining: SessionSlot? = null
+        var watcherToCancel: Job? = null
+
+        synchronized(lock) {
+            when {
+                slot === drainingSlot -> isDrainingSlot = true
+                slot === handoffNextSlot -> {
+                    handoffNextSlot = null
+                    isNextSlot = true
+                }
+                slot === primarySlot -> {
+                    primarySlot = null
+                    auxNext = handoffNextSlot
+                    auxDraining = drainingSlot
+                    handoffNextSlot = null
+                    drainingSlot = null
+                    watcherToCancel = drainWatcherJob
+                    drainWatcherJob = null
+                    primaryCallback = activeListener
+                    activeListener = null
+                    preSetupQueue.clear()
+                    handoffGate.reset()
+                }
+                else -> return
+            }
+        }
+
+        if (isDrainingSlot) {
+            finishHandoffDrain("old_closed_code_$code")
+            return
+        }
+        if (isNextSlot) {
+            Log.w(LOG_TAG, "Gemini GoAway handoff next-session failed (slot=${slot.id}, code=$code); keeping current session")
+            return
+        }
+
+        watcherToCancel?.cancel()
+        closeSlotWebSocket(auxNext, "primary_closed", cancel = true)
+        closeSlotWebSocket(auxDraining, "primary_closed", cancel = true)
+        Log.i(LOG_TAG, "Gemini WS closed (slot=${slot.id}, code=$code, reason=$reason, isError=$isError)")
+        primaryCallback?.onDisconnected(code, reason, isError, isAuthOrConfig)
+    }
+
+    private fun startGoAwayHandoffLocked(triggerReason: String): Boolean {
+        if (handoffNextSlot != null || drainingSlot != null) {
+            Log.i(LOG_TAG, "Gemini GoAway handoff already in progress; ignoring ($triggerReason)")
+            return false
+        }
+        val apiKey = lastApiKey
+        if (apiKey.isNullOrBlank()) {
+            Log.w(LOG_TAG, "Cannot start GoAway handoff: no active API key")
+            return false
+        }
+        val nextSlot = SessionSlot(id = slotSeq.incrementAndGet())
+        handoffNextSlot = nextSlot
+        val request = buildRequest(apiKey)
+        Log.i(LOG_TAG, "Gemini GoAway handoff: opening background session (nextSlot=${nextSlot.id}, trigger=$triggerReason)")
+        val ws = okHttpClient.newWebSocket(request, createWsListener(nextSlot))
+        nextSlot.webSocket = ws
+        return true
     }
 
     private fun sendSetup(webSocket: WebSocket) {
@@ -220,7 +366,7 @@ class GeminiLiveTranslateClient {
         webSocket.send(root.toString())
     }
 
-    private fun handleServerMessage(webSocket: WebSocket, rawJson: String) {
+    private fun handleServerMessage(slot: SessionSlot, rawJson: String) {
         val json = try {
             JSONObject(rawJson)
         } catch (e: Exception) {
@@ -229,40 +375,60 @@ class GeminiLiveTranslateClient {
         }
 
         if (json.has("setupComplete")) {
-            val queuedChunks: List<ByteArray>
-            val callback: Listener?
+            handleSetupComplete(slot)
+        }
+
+        val callback: Listener?
+        val isPrimary: Boolean
+        val isDraining: Boolean
+        var shouldStartHandoff = false
+        var goAwayTimeLeft: String? = null
+
+        synchronized(lock) {
+            when {
+                slot === primarySlot -> {
+                    isPrimary = true
+                    isDraining = false
+                }
+                slot === drainingSlot -> {
+                    isPrimary = false
+                    isDraining = true
+                }
+                else -> return
+            }
+            callback = activeListener
+            if (isPrimary) {
+                json.optJSONObject("goAway")?.let { goAway ->
+                    goAwayTimeLeft = goAway.optString("timeLeft").takeIf { it.isNotEmpty() }
+                    shouldStartHandoff = true
+                }
+            }
+        }
+
+        if (shouldStartHandoff) {
+            callback?.onGoAway(goAwayTimeLeft)
             synchronized(lock) {
-                if (webSocket !== activeWebSocket) return
-                setupComplete = true
-                queuedChunks = preSetupQueue.toList()
-                preSetupQueue.clear()
-                callback = activeListener
+                if (slot === primarySlot) {
+                    startGoAwayHandoffLocked("server_goaway")
+                }
             }
-            Log.i(LOG_TAG, "Gemini WS setupComplete (flushing ${queuedChunks.size} buffered chunks)")
-            for (chunk in queuedChunks) {
-                sendAudioChunkFrame(webSocket, chunk)
-            }
-            callback?.onSetupComplete()
         }
 
-        val callback = synchronized(lock) {
-            if (webSocket !== activeWebSocket) return
-            activeListener
-        } ?: return
-
-        json.optJSONObject("goAway")?.let { goAway ->
-            val timeLeft = goAway.optString("timeLeft").takeIf { it.isNotEmpty() }
-            callback.onGoAway(timeLeft)
-        }
+        if (callback == null) return
 
         json.optJSONObject("serverContent")?.let { sc ->
             val transcript = sc.optJSONObject("outputTranscription")?.optString("text")
             if (!transcript.isNullOrBlank()) {
-                callback.onOutputTranscript(transcript)
+                val drainingNow = synchronized(lock) { handoffGate.isDraining }
+                if (isPrimary && drainingNow) {
+                    Log.i(LOG_TAG, "Translated(ka) [handoff-buffered]: $transcript")
+                } else {
+                    callback.onOutputTranscript(transcript)
+                }
             }
 
             if (sc.optBoolean("interrupted", false)) {
-                Log.i(LOG_TAG, "Gemini serverContent.interrupted=true")
+                Log.i(LOG_TAG, "Gemini serverContent.interrupted=true (slot=${slot.id})")
             }
 
             val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
@@ -282,9 +448,154 @@ class GeminiLiveTranslateClient {
                         if (pcm.isEmpty() || isTinyAllZeroChunk(pcm)) {
                             continue
                         }
-                        callback.onAudioChunk(pcm)
+                        if (isDraining) {
+                            synchronized(lock) {
+                                if (slot === drainingSlot) {
+                                    slot.lastAudioRxMs = SystemClock.elapsedRealtime()
+                                }
+                            }
+                            callback.onAudioChunk(pcm)
+                        } else if (isPrimary) {
+                            val passThrough = synchronized(lock) {
+                                if (slot !== primarySlot) {
+                                    null
+                                } else {
+                                    handoffGate.onNewSessionAudio(pcm)
+                                }
+                            }
+                            if (passThrough != null) {
+                                callback.onAudioChunk(passThrough)
+                            }
+                        }
                     }
                 }
+            }
+
+            if (isDraining && sc.optBoolean("turnComplete", false)) {
+                finishHandoffDrain("old_turn_complete")
+            }
+        }
+    }
+
+    private fun handleSetupComplete(slot: SessionSlot) {
+        var isNextHandoff = false
+        var oldPrimary: SessionSlot? = null
+        var queuedChunks: List<ByteArray> = emptyList()
+        var callback: Listener? = null
+
+        synchronized(lock) {
+            if (slot === handoffNextSlot) {
+                slot.setupComplete = true
+                oldPrimary = primarySlot
+                primarySlot = slot
+                handoffNextSlot = null
+                isNextHandoff = true
+                if (oldPrimary != null) {
+                    val now = SystemClock.elapsedRealtime()
+                    oldPrimary?.lastAudioRxMs = now
+                    drainingSlot = oldPrimary
+                    handoffSwitchElapsedMs = now
+                    handoffGate.beginDrain()
+                }
+            } else if (slot === primarySlot) {
+                slot.setupComplete = true
+                queuedChunks = preSetupQueue.toList()
+                preSetupQueue.clear()
+                callback = activeListener
+            } else {
+                return
+            }
+        }
+
+        if (isNextHandoff) {
+            val prev = oldPrimary
+            Log.i(
+                LOG_TAG,
+                "Gemini GoAway handoff switched outgoing 16kHz audio to slot=${slot.id} (draining oldSlot=${prev?.id})"
+            )
+            if (prev?.setupComplete == true) {
+                try {
+                    val payload = JSONObject()
+                        .put("realtimeInput", JSONObject().put("audioStreamEnd", true))
+                        .toString()
+                    prev.webSocket?.send(payload)
+                    Log.i(LOG_TAG, "Gemini WS sent audioStreamEnd=true on draining oldSlot=${prev.id}")
+                } catch (_: Exception) {
+                }
+                startDrainWatcher(prev)
+            } else if (prev != null) {
+                finishHandoffDrain("old_not_ready")
+            }
+            return
+        }
+
+        Log.i(LOG_TAG, "Gemini WS setupComplete (slot=${slot.id}, flushing ${queuedChunks.size} buffered chunks)")
+        val ws = slot.webSocket
+        if (ws != null) {
+            for (chunk in queuedChunks) {
+                sendAudioChunkFrame(ws, chunk)
+            }
+        }
+        callback?.onSetupComplete()
+    }
+
+    private fun startDrainWatcher(draining: SessionSlot) {
+        synchronized(lock) {
+            drainWatcherJob?.cancel()
+            drainWatcherJob = scope.launch(Dispatchers.Default) {
+                try {
+                    while (isActive) {
+                        delay(HANDOFF_DRAIN_POLL_MS)
+                        val reason = synchronized(lock) {
+                            if (drainingSlot !== draining) {
+                                return@launch
+                            }
+                            val now = SystemClock.elapsedRealtime()
+                            val elapsedSinceSwitch = now - handoffSwitchElapsedMs
+                            val silenceSinceLastAudio = now - draining.lastAudioRxMs
+                            when {
+                                elapsedSinceSwitch >= HANDOFF_DRAIN_MAX_MS -> "max_drain_timeout"
+                                elapsedSinceSwitch >= HANDOFF_DRAIN_MIN_WAIT_MS &&
+                                    silenceSinceLastAudio >= HANDOFF_DRAIN_SILENCE_MS -> "old_audio_drained"
+                                else -> null
+                            }
+                        }
+                        if (reason != null) {
+                            finishHandoffDrain(reason)
+                            return@launch
+                        }
+                    }
+                } catch (_: CancellationException) {
+                    // Normal shutdown
+                }
+            }
+        }
+    }
+
+    private fun finishHandoffDrain(reason: String) {
+        val old: SessionSlot
+        val watcher: Job?
+        val flushed: List<ByteArray>
+        val callback: Listener?
+
+        synchronized(lock) {
+            old = drainingSlot ?: return
+            drainingSlot = null
+            watcher = drainWatcherJob
+            drainWatcherJob = null
+            flushed = handoffGate.completeDrain()
+            callback = activeListener
+        }
+
+        watcher?.cancel()
+        closeSlotWebSocket(old, "goaway_handoff_complete", cancel = false)
+        Log.i(
+            LOG_TAG,
+            "Gemini GoAway handoff complete (oldSlot=${old.id}, reason=$reason, flushedAudio=${flushed.size}, zero overlap)"
+        )
+        if (callback != null) {
+            for (chunk in flushed) {
+                callback.onAudioChunk(chunk)
             }
         }
     }
@@ -320,18 +631,22 @@ class GeminiLiveTranslateClient {
         preSetupQueue.addLast(chunk)
     }
 
-    private fun isCurrentSocket(webSocket: WebSocket): Boolean = synchronized(lock) {
-        webSocket === activeWebSocket
+    private fun isTrackedSlot(slot: SessionSlot): Boolean = synchronized(lock) {
+        slot === primarySlot || slot === handoffNextSlot || slot === drainingSlot
     }
 
-    private fun detachIfCurrent(webSocket: WebSocket): Listener? = synchronized(lock) {
-        if (webSocket !== activeWebSocket) return null
-        val cb = activeListener
-        activeWebSocket = null
-        activeListener = null
-        setupComplete = false
-        preSetupQueue.clear()
-        cb
+    private fun closeSlotWebSocket(slot: SessionSlot?, reason: String, cancel: Boolean) {
+        val ws = slot?.webSocket ?: return
+        try {
+            ws.close(WS_CLOSE_NORMAL, reason.take(120))
+        } catch (_: Exception) {
+        }
+        if (cancel) {
+            try {
+                ws.cancel()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun isTinyAllZeroChunk(bytes: ByteArray): Boolean {

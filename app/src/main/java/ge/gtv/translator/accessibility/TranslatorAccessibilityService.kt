@@ -11,6 +11,7 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import androidx.core.content.ContextCompat
+import ge.gtv.translator.BuildConfig
 import ge.gtv.translator.capture.ProjectionRequestActivity
 import ge.gtv.translator.core.LOG_TAG
 import ge.gtv.translator.core.TranslatorBus
@@ -23,6 +24,7 @@ class TranslatorAccessibilityService : AccessibilityService() {
     companion object {
         const val ACTION_TOGGLE = "ge.gtv.translator.ACTION_TOGGLE"
         const val ACTION_STAGE1_PROBE = "ge.gtv.translator.ACTION_STAGE1_PROBE"
+        const val ACTION_TEST_GOAWAY = "ge.gtv.translator.ACTION_TEST_GOAWAY"
         private const val TCL_KEYCODE_MENU = 4514
         private const val SCAN_CODE_MENU = 139
         private const val LONG_PRESS_TIMEOUT_MS = 800L
@@ -64,6 +66,12 @@ class TranslatorAccessibilityService : AccessibilityService() {
                         ProjectionRequestActivity.MODE_STAGE1_PROBE
                     )
                 }
+                ACTION_TEST_GOAWAY -> {
+                    if (BuildConfig.DEBUG) {
+                        Log.i(LOG_TAG, "Broadcast received: ACTION_TEST_GOAWAY")
+                        TranslatorForegroundService.triggerTestGoAway(this@TranslatorAccessibilityService)
+                    }
+                }
             }
         }
     }
@@ -78,6 +86,9 @@ class TranslatorAccessibilityService : AccessibilityService() {
         val filter = IntentFilter().apply {
             addAction(ACTION_TOGGLE)
             addAction(ACTION_STAGE1_PROBE)
+            if (BuildConfig.DEBUG) {
+                addAction(ACTION_TEST_GOAWAY)
+            }
         }
         ContextCompat.registerReceiver(this, commandReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
         queryRootPackageName()

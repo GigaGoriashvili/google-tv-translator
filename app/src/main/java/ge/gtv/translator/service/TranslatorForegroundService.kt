@@ -14,6 +14,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import ge.gtv.translator.BuildConfig
 import ge.gtv.translator.R
 import ge.gtv.translator.audio.PlaybackAndDuckingEngine
 import ge.gtv.translator.capture.AudioCaptureEngine
@@ -38,6 +39,7 @@ class TranslatorForegroundService : Service() {
     companion object {
         const val ACTION_START_WITH_PROJECTION = "ge.gtv.translator.service.START_WITH_PROJECTION"
         const val ACTION_STOP = "ge.gtv.translator.service.STOP"
+        const val ACTION_TEST_GOAWAY = "ge.gtv.translator.service.TEST_GOAWAY"
 
         private const val EXTRA_MODE = "extra_mode"
         private const val EXTRA_RESULT_CODE = "extra_result_code"
@@ -67,6 +69,14 @@ class TranslatorForegroundService : Service() {
         fun stop(context: Context) {
             val intent = Intent(context, TranslatorForegroundService::class.java).apply {
                 action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+
+        fun triggerTestGoAway(context: Context) {
+            if (!BuildConfig.DEBUG) return
+            val intent = Intent(context, TranslatorForegroundService::class.java).apply {
+                action = ACTION_TEST_GOAWAY
             }
             context.startService(intent)
         }
@@ -104,6 +114,16 @@ class TranslatorForegroundService : Service() {
         when (intent?.action) {
             ACTION_START_WITH_PROJECTION -> handleStartWithProjection(intent)
             ACTION_STOP -> handleStop(showDisabledOverlay = true)
+            ACTION_TEST_GOAWAY -> {
+                if (BuildConfig.DEBUG) {
+                    val started = if (::liveController.isInitialized) {
+                        liveController.triggerSimulatedGoAway()
+                    } else {
+                        false
+                    }
+                    Log.i(LOG_TAG, "ACTION_TEST_GOAWAY triggered (started=$started)")
+                }
+            }
         }
         return START_NOT_STICKY
     }

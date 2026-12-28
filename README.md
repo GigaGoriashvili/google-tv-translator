@@ -6,18 +6,19 @@ Powered by Google's **`gemini-4-live-translate`** over Gemini Live API (`v1beta`
 
 ## Architecture Highlights
 
-- **Audio capture:** `MediaProjection` + `AudioPlaybackCaptureConfiguration` (16 kHz mono PCM) with one-time ADB `PROJECT_MEDIA allow` — silent, zero prompt, reboot-persistent on Android 11.
-- **Smart ducking + Mute/Volume safety:** `AudioFocusRequest` uses `USAGE_ASSISTANCE_ACCESSIBILITY` (`AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`) to duck YouTube post-capture, while the translated `AudioTrack` plays on `USAGE_MEDIA` with `ALLOW_CAPTURE_BY_NONE` + `excludeUid(myUid)`. That keeps remote Volume +/- and Mute working normally (`STREAM_ACCESSIBILITY` is excluded from remote Mute on TCL Android 11).
-- **One-button control:** Global `AccessibilityService` detects long-press (~0.8s) on `KEY_MENU` (`≡`) and displays a non-focusable `TYPE_ACCESSIBILITY_OVERLAY` status pill in Georgian.
+- **Audio capture:** `MediaProjection` + `AudioPlaybackCaptureConfiguration` (16 kHz mono PCM16 LE, 100 ms chunks) with one-time ADB `PROJECT_MEDIA allow` — silent, zero prompt, reboot-persistent on Android 11.
+- **Smart ducking + Mute/Volume safety:** `AudioFocusRequest` uses `USAGE_ASSISTANCE_ACCESSIBILITY` (`AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`) to duck YouTube post-capture only when real audible Georgian PCM arrives; unducking is tied to `AudioTrack.playbackHeadPosition` (+1.5s silence). Playback uses `USAGE_MEDIA` with `ALLOW_CAPTURE_BY_NONE` + `excludeUid(myUid)` so remote Volume +/- and Mute work normally on TCL Android 11.
+- **One-button control:** Global `AccessibilityService` detects long-press (~0.8s) on `KEY_MENU` (`≡`, TCL `keyCode = 4514` / `scanCode = 139`) and displays a non-focusable `TYPE_ACCESSIBILITY_OVERLAY` status pill in Georgian.
+- **Ad handling (`AD_PAUSED`):** Calibrated geometric `640×360` `ImageReader` UI-layer detector scoped strictly to `com.google.android.youtube.tv` (overlay-pill excluded, `rootInActiveWindow` fallback, TCL `com.tcl.gamebar` ignored, 2-frame enter/exit hysteresis).
+- **Resilience (`v1.0.0`):** Seamless non-overlapping 60-minute `GoAway` WebSocket handoff (`HandoffAudioGate`), exponential backoff reconnect (`1s → 2s → 5s`, max 3), and R8-minified Release APK with 0 native `.so` libraries.
 - **Lightweight footprint:** Pure Kotlin + Android Views (no Compose or ML bloat) targeting 2 GB RAM TVs (`armeabi-v7a`).
-- **Ad handling (Stage 3):** Geometric `640×360` `ImageReader` UI-layer detector scoped strictly to `com.google.android.youtube.tv`.
 
 ## Roadmap
 
-- **Stage 1 (current):** Project skeleton & on-device hardware validation probe (`KEY_MENU` vs TCL `GlobalKeyService`, `USAGE_MEDIA` playback + `MAY_DUCK` + zero self-capture, `640×360` `VirtualDisplay` + transparent `MediaProjection` trampoline Activity, RAM/timing telemetry).
-- **Stage 2:** End-to-end `gemini-4-live-translate` WebSocket MVP (16 kHz → 24 kHz Georgian playback, playout-aware unducking, `OFF / ARMED / TRANSLATING` state machine + 1.5–2.0s speech/VAD filter).
-- **Stage 3:** `AD_PAUSED` visual ad detector calibrated on skippable, 6s bumper, QR, and CC cases.
-- **Stage 4:** Seamless non-overlapping 60-minute `GoAway` handoff, reconnect/error overlay, standby/reboot testing, release APK.
+- **Stage 1 (completed):** Project skeleton & on-device hardware validation probe (`5fcce59`, `9076b09`).
+- **Stage 2 (completed):** End-to-end `gemini-4-live-translate` WebSocket MVP (16 kHz → 24 kHz Georgian playback, playout-aware ducking, `OFF / ARMED / TRANSLATING` + 1.8s speech/VAD filter) (`6b17c20`).
+- **Stage 3 (completed):** `AD_PAUSED` visual ad detector calibrated on real YouTube TV ad metrics, top-right overlay exclusion, and `rootInActiveWindow` fallback (`6b3275c`).
+- **Stage 4 (completed):** Non-overlapping `GoAway` handoff, exponential backoff reconnect, R8-minified Release APK (`1.0.0`), and `-Release` / `-VerifyOnly` deploy tooling.
 
 ## Configuration
 
@@ -28,21 +29,22 @@ sdk.dir=/path/to/Android/Sdk
 GEMINI_API_KEY=your_key_here
 ```
 
-`local.properties` is excluded by `.gitignore` and never committed.
+Optionally, configure a custom release keystore in `local.properties` (`RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`). If omitted, `assembleRelease` signs with the local debug key for private sideloading. `local.properties` is excluded by `.gitignore` and never committed.
 
 ## Build & Deploy
 
-> **TCL Google TV note:** `scripts/deploy-tv.ps1` automatically grants `APP_AUTO_START allow` (required for `TclAppBootManagerImpl` to bind `AccessibilityService`) and registers the package in `TGuardService`'s `mKillWhiteList` (non-destructive, keeps TCL RAM management enabled). Reboot persistence for `mKillWhiteList` should be verified during Stage 4 (or configured via TCL's Safety Guard UI).
+> **TCL Google TV note:** `scripts/deploy-tv.ps1` automatically grants `APP_AUTO_START allow` (required for `TclAppBootManagerImpl` to bind `AccessibilityService`) and registers the package in `TGuardService`'s `mKillWhiteList` (non-destructive, keeps TCL RAM management enabled). After a full TV reboot, run `-VerifyOnly` to confirm whether `mKillWhiteList` persisted.
 
 ```powershell
-# Build debug APK
-.\gradlew.bat assembleDebug
+# Run unit tests and build Debug + Release APKs
+.\gradlew.bat testDebugUnitTest assembleDebug assembleRelease
 
-# Deploy, grant one-time permissions, enable AccessibilityService & Doze whitelist
+# Deploy Release APK (recommended)
+.\scripts\deploy-tv.ps1 -TvIp <TV_IP> -Release
+
+# Deploy Debug APK
 .\scripts\deploy-tv.ps1 -TvIp <TV_IP>
 
-# Run automated Stage 1 hardware validation probe
-adb -s <TV_IP>:5555 logcat -c
-adb -s <TV_IP>:5555 shell am broadcast -a ge.gtv.translator.ACTION_STAGE1_PROBE
-adb -s <TV_IP>:5555 logcat -d -s TvTranslator
+# Read-only health check (e.g., after TV reboot)
+.\scripts\deploy-tv.ps1 -TvIp <TV_IP> -VerifyOnly
 ```

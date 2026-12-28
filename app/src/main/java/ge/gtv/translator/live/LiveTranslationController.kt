@@ -12,6 +12,9 @@ import ge.gtv.translator.core.LOG_TAG
 import ge.gtv.translator.core.TranslatorBus
 import ge.gtv.translator.core.TranslatorState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class LiveTranslationController(
     private val audioCaptureEngine: AudioCaptureEngine,
@@ -31,14 +34,13 @@ class LiveTranslationController(
         private const val TRANSLATING_SILENCE_RMS = 80.0
         private const val TRANSLATING_SILENCE_TIMEOUT_MS = 45_000L
         private const val ARMED_INACTIVITY_TIMEOUT_MS = 90L * 60_000L
-        private const val RECONNECT_COOLDOWN_MS = 5_000L
-        private const val MAX_CONSECUTIVE_CONNECT_FAILURES = 3
         private const val ARMED_ACTIVE_LOG_CHUNKS = 10 // ~1 s when audio is non-silent
         private const val ARMED_SILENT_LOG_CHUNKS = 100 // ~10 s when silent
     }
 
     private val stateLock = Any()
-    private val geminiClient = GeminiLiveTranslateClient()
+    private val geminiClient = GeminiLiveTranslateClient(scope)
+    private val reconnectPolicy = ReconnectBackoffPolicy()
     private val vad = SpeechVadDetector()
     private val adDetector = AdVisualDetector()
     private val preRollBuffer = ArrayDeque<ByteArray>()
@@ -50,8 +52,8 @@ class LiveTranslationController(
     private var lastTranslatingAudioMs: Long = 0L
     private var translatingSilenceMs: Long = 0L
     private var adPausedChunkCount: Int = 0
-    private var reconnectCooldownUntilMs: Long = 0L
-    private var consecutiveFailures: Int = 0
+    private var isReconnecting: Boolean = false
+    private var reconnectJob: Job? = null
     private var sessionStartElapsedMs: Long = 0L
     private var receivedSetupComplete: Boolean = false
     private var firstAudioLogged: Boolean = false
@@ -73,6 +75,7 @@ class LiveTranslationController(
         }
 
         val now = SystemClock.elapsedRealtime()
+        val oldReconnect: Job?
         synchronized(stateLock) {
             activeProjection = projection
             vad.reset()
@@ -82,14 +85,17 @@ class LiveTranslationController(
             lastTranslatingAudioMs = 0L
             translatingSilenceMs = 0L
             adPausedChunkCount = 0
-            reconnectCooldownUntilMs = 0L
-            consecutiveFailures = 0
+            isReconnecting = false
+            oldReconnect = reconnectJob
+            reconnectJob = null
+            reconnectPolicy.reset()
             receivedSetupComplete = false
             firstAudioLogged = false
             outputAudioChunksCount = 0
             resetWindowStatsLocked()
             state = TranslatorState.ARMED
         }
+        oldReconnect?.cancel()
 
         // VirtualDisplay is only active during TRANSLATING and AD_PAUSED.
         screenProbeEngine.stop()
@@ -100,8 +106,16 @@ class LiveTranslationController(
         Log.i(LOG_TAG, "State -> ARMED (VAD trigger=1800ms, silenceTimeout=45000ms)")
     }
 
+    fun triggerSimulatedGoAway(): Boolean {
+        val allowed = synchronized(stateLock) {
+            state == TranslatorState.TRANSLATING && !isReconnecting
+        }
+        return if (allowed) geminiClient.simulateGoAwayForTest() else false
+    }
+
     fun stopImmediately() {
         val prev: TranslatorState
+        val oldReconnect: Job?
         synchronized(stateLock) {
             prev = state
             state = TranslatorState.OFF
@@ -112,10 +126,15 @@ class LiveTranslationController(
             lastTranslatingAudioMs = 0L
             translatingSilenceMs = 0L
             adPausedChunkCount = 0
+            isReconnecting = false
+            oldReconnect = reconnectJob
+            reconnectJob = null
+            reconnectPolicy.reset()
             receivedSetupComplete = false
             firstAudioLogged = false
             resetWindowStatsLocked()
         }
+        oldReconnect?.cancel()
         screenProbeEngine.stop()
         geminiClient.closeImmediately("user_stop")
         playbackEngine.stopStreamingImmediately()
@@ -161,21 +180,12 @@ class LiveTranslationController(
                     windowZcrSum += chunk.zcr
                     if (chunk.peak > windowPeak) windowPeak = chunk.peak
 
-                    val cooldownActive = now < reconnectCooldownUntilMs
-                    val decision = if (cooldownActive) {
-                        SpeechVadDetector.VadDecision(
-                            isSpeechFrame = false,
-                            triggered = false,
-                            speechAccumMs = 0L
-                        )
-                    } else {
-                        vad.processChunk(
-                            rms = chunk.rms,
-                            speechBandRms = chunk.speechBandRms,
-                            speechBandRatio = chunk.speechBandRatio,
-                            zcr = chunk.zcr
-                        )
-                    }
+                    val decision = vad.processChunk(
+                        rms = chunk.rms,
+                        speechBandRms = chunk.speechBandRms,
+                        speechBandRatio = chunk.speechBandRatio,
+                        zcr = chunk.zcr
+                    )
 
                     val logTarget = if (windowPeak > 0) ARMED_ACTIVE_LOG_CHUNKS else ARMED_SILENT_LOG_CHUNKS
                     if (windowChunks >= logTarget) {
@@ -185,8 +195,7 @@ class LiveTranslationController(
                         Log.i(
                             LOG_TAG,
                             "ARMED audio: avgRms=${"%.1f".format(avgRms)} speechRms=${"%.1f".format(avgSpeechRms)} " +
-                                "zcr=${"%.3f".format(avgZcr)} peak=$windowPeak vadStreakMs=${decision.speechAccumMs}" +
-                                if (cooldownActive) " (cooldown)" else ""
+                                "zcr=${"%.3f".format(avgZcr)} peak=$windowPeak vadStreakMs=${decision.speechAccumMs}"
                         )
                         resetWindowStatsLocked()
                     }
@@ -197,6 +206,8 @@ class LiveTranslationController(
                         preRollBuffer.clear()
                         vad.reset()
                         adDetector.reset()
+                        reconnectPolicy.reset()
+                        isReconnecting = false
                         lastTranslatingAudioMs = now
                         translatingSilenceMs = 0L
                         sessionStartElapsedMs = now
@@ -210,7 +221,14 @@ class LiveTranslationController(
                 }
 
                 TranslatorState.TRANSLATING -> {
-                    geminiClient.sendAudioChunk(chunk.pcm16Le)
+                    if (isReconnecting) {
+                        while (preRollBuffer.size >= PRE_ROLL_CHUNKS) {
+                            preRollBuffer.removeFirst()
+                        }
+                        preRollBuffer.addLast(chunk.pcm16Le)
+                    } else {
+                        geminiClient.sendAudioChunk(chunk.pcm16Le)
+                    }
                     val hasInputAudio = chunk.rms >= TRANSLATING_SILENCE_RMS
                     if (hasInputAudio) {
                         lastTranslatingAudioMs = now
@@ -225,6 +243,10 @@ class LiveTranslationController(
                             vad.reset()
                             adDetector.reset()
                             preRollBuffer.clear()
+                            isReconnecting = false
+                            reconnectJob?.cancel()
+                            reconnectJob = null
+                            reconnectPolicy.reset()
                             armedLastActivityMs = now
                             state = TranslatorState.ARMED
                             stateChangedTo = TranslatorState.ARMED
@@ -325,6 +347,10 @@ class LiveTranslationController(
             if (state == TranslatorState.TRANSLATING && decision.isAdActive) {
                 state = TranslatorState.AD_PAUSED
                 adPausedChunkCount = 0
+                isReconnecting = false
+                reconnectJob?.cancel()
+                reconnectJob = null
+                reconnectPolicy.reset()
                 enterAdPaused = true
             } else if (state == TranslatorState.AD_PAUSED && !decision.isAdActive) {
                 state = TranslatorState.ARMED
@@ -384,7 +410,8 @@ class LiveTranslationController(
                 synchronized(stateLock) {
                     if (state != TranslatorState.TRANSLATING) return
                     receivedSetupComplete = true
-                    consecutiveFailures = 0
+                    reconnectPolicy.reset()
+                    isReconnecting = false
                     setupMs = SystemClock.elapsedRealtime() - sessionStartElapsedMs
                 }
                 Log.i(LOG_TAG, "Gemini session ready in ${setupMs}ms")
@@ -427,51 +454,90 @@ class LiveTranslationController(
                 isError: Boolean,
                 isAuthOrConfigError: Boolean
             ) {
-                var backToArmed = false
+                playbackEngine.stopStreamingImmediately()
+
+                val scheduledDelayMs: Long?
+                val attemptNumber: Int
+                val maxAttempts: Int
                 val fatalError: Boolean
-                val failures: Int
+                val oldReconnect: Job?
 
                 synchronized(stateLock) {
                     if (state != TranslatorState.TRANSLATING) return
-                    if (!receivedSetupComplete || isError) {
-                        consecutiveFailures++
-                    }
-                    failures = consecutiveFailures
-                    fatalError = isAuthOrConfigError || consecutiveFailures >= MAX_CONSECUTIVE_CONNECT_FAILURES
-                    if (fatalError) {
+                    maxAttempts = reconnectPolicy.maxAttempts
+                    if (isAuthOrConfigError) {
+                        fatalError = true
+                        scheduledDelayMs = null
+                        attemptNumber = reconnectPolicy.attemptsUsed
                         state = TranslatorState.OFF
+                        isReconnecting = false
+                        oldReconnect = reconnectJob
+                        reconnectJob = null
+                        reconnectPolicy.reset()
                     } else {
-                        state = TranslatorState.ARMED
-                        reconnectCooldownUntilMs = SystemClock.elapsedRealtime() + RECONNECT_COOLDOWN_MS
-                        armedLastActivityMs = SystemClock.elapsedRealtime()
-                        vad.reset()
-                        adDetector.reset()
-                        preRollBuffer.clear()
-                        backToArmed = true
+                        val nextDelay = reconnectPolicy.nextDelayMsOrNull()
+                        attemptNumber = reconnectPolicy.attemptsUsed
+                        if (nextDelay != null) {
+                            fatalError = false
+                            scheduledDelayMs = nextDelay
+                            isReconnecting = true
+                            oldReconnect = reconnectJob
+                        } else {
+                            fatalError = true
+                            scheduledDelayMs = null
+                            state = TranslatorState.OFF
+                            isReconnecting = false
+                            oldReconnect = reconnectJob
+                            reconnectJob = null
+                            reconnectPolicy.reset()
+                        }
                     }
                 }
-
-                playbackEngine.stopStreamingImmediately()
-                if (fatalError || backToArmed) {
-                    screenProbeEngine.stop()
-                }
+                oldReconnect?.cancel()
 
                 if (fatalError) {
-                    Log.e(
-                        LOG_TAG,
-                        "Gemini fatal disconnect (code=$code, authOrConfig=$isAuthOrConfigError, failures=$failures): $reason"
-                    )
+                    screenProbeEngine.stop()
+                    if (isAuthOrConfigError) {
+                        Log.e(LOG_TAG, "Gemini fatal auth/config disconnect (code=$code): $reason")
+                    } else {
+                        Log.e(LOG_TAG, "Gemini reconnect exhausted after $maxAttempts attempts (code=$code): $reason")
+                    }
                     onConnectionError()
                     onRequestServiceStop(false)
-                } else if (backToArmed) {
+                } else if (scheduledDelayMs != null) {
                     Log.w(
                         LOG_TAG,
-                        "Gemini disconnected (code=$code, failures=$failures): $reason -> ARMED cooldown ${RECONNECT_COOLDOWN_MS}ms"
+                        "Gemini transient disconnect (code=$code): $reason -> reconnect #$attemptNumber/$maxAttempts in ${scheduledDelayMs}ms"
                     )
-                    onStateChanged(TranslatorState.ARMED)
+                    val job = scope.launch {
+                        delay(scheduledDelayMs)
+                        executeScheduledReconnect()
+                    }
+                    synchronized(stateLock) {
+                        reconnectJob = job
+                    }
                 }
             }
         }
+    }
+
+    private fun executeScheduledReconnect() {
+        val preRoll: List<ByteArray>
+        val attemptNumber: Int
+        synchronized(stateLock) {
+            if (state != TranslatorState.TRANSLATING || !isReconnecting) return
+            isReconnecting = false
+            reconnectJob = null
+            receivedSetupComplete = false
+            firstAudioLogged = false
+            sessionStartElapsedMs = SystemClock.elapsedRealtime()
+            attemptNumber = reconnectPolicy.attemptsUsed
+            preRoll = preRollBuffer.toList()
+            preRollBuffer.clear()
+        }
+        Log.i(LOG_TAG, "Executing scheduled Gemini reconnect #$attemptNumber (preRoll=${preRoll.size})")
+        playbackEngine.startStreamingSession(scope)
+        geminiClient.connect(BuildConfig.GEMINI_API_KEY, preRoll, createWsListener())
     }
 
     private fun resetWindowStatsLocked() {

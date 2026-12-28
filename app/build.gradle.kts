@@ -15,6 +15,16 @@ val geminiApiKey: String = localProps.getProperty("GEMINI_API_KEY", "").trim()
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
 
+val releaseStoreFilePath: String = localProps.getProperty("RELEASE_STORE_FILE", "").trim()
+val releaseStorePassword: String = localProps.getProperty("RELEASE_STORE_PASSWORD", "").trim()
+val releaseKeyAlias: String = localProps.getProperty("RELEASE_KEY_ALIAS", "").trim()
+val releaseKeyPassword: String = localProps.getProperty("RELEASE_KEY_PASSWORD", "").trim()
+val hasReleaseSigning = releaseStoreFilePath.isNotEmpty() &&
+    releaseStorePassword.isNotEmpty() &&
+    releaseKeyAlias.isNotEmpty() &&
+    releaseKeyPassword.isNotEmpty() &&
+    rootProject.file(releaseStoreFilePath).isFile
+
 android {
     namespace = "ge.gtv.translator"
     compileSdk = 34
@@ -24,15 +34,32 @@ android {
         applicationId = "ge.gtv.translator"
         minSdk = 29
         targetSdk = 30
-        versionCode = 3
-        versionName = "0.3.0-stage3"
+        versionCode = 4
+        versionName = "1.0.0"
 
         buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = rootProject.file(releaseStoreFilePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -42,6 +69,11 @@ android {
 
     buildFeatures {
         buildConfig = true
+    }
+
+    lint {
+        // Private sideload app intentionally targets Android 11 (SDK 30).
+        disable += "ExpiredTargetSdkVersion"
     }
 
     compileOptions {
