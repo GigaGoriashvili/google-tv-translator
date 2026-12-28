@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TV ლაივ თარჯიმანი</string>
+    <string name="accessibility_service_description">პულტის მენიუს ღილაკზე (≡) ხანგრძლივი დაჭერით რთავს და თიშავს ლაივ თარგმანს და აჩვენებს მოკლე სტატუს-შეტყობინებას.</string>
+    <string name="status_enabled">თარგმანი ჩაირთო</string>
+    <string name="status_disabled">თარგმანი გაითიშა</string>
+    <string name="status_probe_running">ეტაპი 1: დიაგნოსტიკა...</string>
+    <string name="status_probe_done">დიაგნოსტიკა დასრულდა</string>
+    <string name="status_projection_denied">წვდომა უარყოფილია</string>
+    <string name="notif_channel_name">ლაივ თარჯიმანი</string>
+    <string name="notif_title">TV ლაივ თარჯიმანი</string>
+    <string name="notif_text_armed">მზადყოფნაშია (ARMED)</string>
+    <string name="notif_text_probe">ეტაპი 1 დიაგნოსტიკა მიმდინარეობს</string>
+</resources>

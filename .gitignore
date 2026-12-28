@@ -1,0 +1,24 @@
+# Local SDK & API keys (never commit!)
+local.properties
+
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+.cxx/
+captures/
+*.apk
+*.aab
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+
+# Signing keys
+*.jks
+*.keystore
+
+# OS clutter
+.DS_Store
+Thumbs.db
