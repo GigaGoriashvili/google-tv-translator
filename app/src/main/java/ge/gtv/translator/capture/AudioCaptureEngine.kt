@@ -23,10 +23,18 @@ class AudioCaptureEngine {
     companion object {
         const val SAMPLE_RATE_HZ = 16_000
         const val CHUNK_SAMPLES = 1_600 // 100 ms at 16 kHz (3,200 bytes PCM16 mono)
+
+        // 1-pole bandpass filter (~250 Hz - 3,400 Hz) coefficients at 16 kHz.
+        private const val BANDPASS_ALPHA_HP = 0.906
+        private const val BANDPASS_ALPHA_LP = 0.572
     }
 
-    data class ChunkStats(
+    data class AudioChunk(
+        val pcm16Le: ByteArray,
         val rms: Double,
+        val speechBandRms: Double,
+        val speechBandRatio: Double,
+        val zcr: Double,
         val peak: Int,
         val samplesRead: Int
     )
@@ -38,7 +46,7 @@ class AudioCaptureEngine {
     fun start(
         projection: MediaProjection,
         scope: CoroutineScope,
-        onChunk: (ChunkStats) -> Unit
+        onChunk: (AudioChunk) -> Unit
     ) {
         stop()
 
@@ -81,20 +89,60 @@ class AudioCaptureEngine {
         captureJob = scope.launch(Dispatchers.IO) {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             val buffer = ShortArray(CHUNK_SAMPLES)
+            var prevRaw = 0.0
+            var hpState = 0.0
+            var lpState = 0.0
+            var prevSample = 0
             try {
                 while (isActive) {
                     val read = record.read(buffer, 0, CHUNK_SAMPLES)
                     if (read > 0) {
+                        val pcmBytes = ByteArray(read * 2)
                         var sumSq = 0.0
+                        var speechSumSq = 0.0
+                        var zeroCrossings = 0
                         var peak = 0
                         for (i in 0 until read) {
                             val s = buffer[i].toInt()
+                            val byteIdx = i * 2
+                            pcmBytes[byteIdx] = (s and 0xFF).toByte()
+                            pcmBytes[byteIdx + 1] = ((s ushr 8) and 0xFF).toByte()
+
                             val a = abs(s)
                             if (a > peak) peak = a
-                            sumSq += s.toDouble() * s.toDouble()
+
+                            val x = s.toDouble()
+                            sumSq += x * x
+
+                            hpState = BANDPASS_ALPHA_HP * (hpState + x - prevRaw)
+                            prevRaw = x
+                            lpState += BANDPASS_ALPHA_LP * (hpState - lpState)
+                            speechSumSq += lpState * lpState
+
+                            if (i > 0 && (prevSample >= 0) != (s >= 0)) {
+                                zeroCrossings++
+                            }
+                            prevSample = s
                         }
                         val rms = sqrt(sumSq / read)
-                        onChunk(ChunkStats(rms = rms, peak = peak, samplesRead = read))
+                        val speechBandRms = sqrt(speechSumSq / read)
+                        val speechBandRatio = if (rms > 1e-6) {
+                            (speechBandRms / rms).coerceIn(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                        val zcr = zeroCrossings.toDouble() / read
+                        onChunk(
+                            AudioChunk(
+                                pcm16Le = pcmBytes,
+                                rms = rms,
+                                speechBandRms = speechBandRms,
+                                speechBandRatio = speechBandRatio,
+                                zcr = zcr,
+                                peak = peak,
+                                samplesRead = read
+                            )
+                        )
                     } else if (read < 0) {
                         Log.w(LOG_TAG, "AudioRecord.read error code=$read")
                         break

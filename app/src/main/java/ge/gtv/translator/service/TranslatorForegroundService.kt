@@ -22,6 +22,7 @@ import ge.gtv.translator.capture.ScreenProbeEngine
 import ge.gtv.translator.core.LOG_TAG
 import ge.gtv.translator.core.TranslatorBus
 import ge.gtv.translator.core.TranslatorState
+import ge.gtv.translator.live.LiveTranslationController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -76,12 +77,25 @@ class TranslatorForegroundService : Service() {
     private val audioCaptureEngine = AudioCaptureEngine()
     private val screenProbeEngine = ScreenProbeEngine()
     private lateinit var playbackEngine: PlaybackAndDuckingEngine
+    private lateinit var liveController: LiveTranslationController
 
     private var probeRunning = false
 
     override fun onCreate() {
         super.onCreate()
         playbackEngine = PlaybackAndDuckingEngine(this)
+        liveController = LiveTranslationController(
+            audioCaptureEngine = audioCaptureEngine,
+            playbackEngine = playbackEngine,
+            scope = serviceScope,
+            onStateChanged = { newState ->
+                TranslatorBus.setState(newState)
+                updateNotificationForState(newState)
+            },
+            onApiKeyMissing = { TranslatorBus.showOverlay(getString(R.string.status_api_key_missing)) },
+            onConnectionError = { TranslatorBus.showOverlay(getString(R.string.status_connection_error)) },
+            onRequestServiceStop = { showDisabledOverlay -> handleStop(showDisabledOverlay) }
+        )
         ensureNotificationChannel()
     }
 
@@ -154,26 +168,17 @@ class TranslatorForegroundService : Service() {
     }
 
     private fun startArmedWithProjection(projection: MediaProjection) {
-        var windowChunks = 0
-        var windowRmsSum = 0.0
-        var windowPeak = 0
-
-        audioCaptureEngine.start(projection, serviceScope) { stats ->
-            windowChunks++
-            windowRmsSum += stats.rms
-            if (stats.peak > windowPeak) windowPeak = stats.peak
-            if (windowChunks >= 10) { // ~1 second summary
-                val avgRms = windowRmsSum / windowChunks
-                Log.i(LOG_TAG, "ARMED audio 1s: avgRms=${"%.1f".format(avgRms)} peak=$windowPeak chunks=$windowChunks")
-                windowChunks = 0
-                windowRmsSum = 0.0
-                windowPeak = 0
-            }
-        }
-        screenProbeEngine.start(projection, serviceScope)
-        TranslatorBus.setState(TranslatorState.ARMED)
         TranslatorBus.showOverlay(getString(R.string.status_enabled))
-        Log.i(LOG_TAG, "State -> ARMED (audio capture + 640x360 screen probe running)")
+        liveController.startArmed(projection)
+    }
+
+    private fun updateNotificationForState(state: TranslatorState) {
+        val text = when (state) {
+            TranslatorState.TRANSLATING -> getString(R.string.notif_text_translating)
+            else -> getString(R.string.notif_text_armed)
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, buildNotification(text))
     }
 
     private fun runStage1ProbeWithProjection(projection: MediaProjection, grantMs: Long) {
@@ -265,6 +270,9 @@ class TranslatorForegroundService : Service() {
     }
 
     private fun tearDownEngines() {
+        if (::liveController.isInitialized) {
+            liveController.stopImmediately()
+        }
         screenProbeEngine.stop()
         audioCaptureEngine.stop()
         playbackEngine.release()
@@ -298,6 +306,9 @@ class TranslatorForegroundService : Service() {
 
     override fun onDestroy() {
         TranslatorBus.onForegroundServiceReady = null
+        if (::liveController.isInitialized) {
+            liveController.destroy()
+        }
         tearDownEngines()
         serviceScope.cancel()
         super.onDestroy()

@@ -74,4 +74,4 @@ adb -s $Target shell dumpsys activity service com.tcl.guard/.memorymanager.TGuar
 Start-Sleep -Seconds 2
 adb -s $Target shell dumpsys accessibility | Select-String -Pattern "Bound services|Enabled services|Crashed services|$PackageName" -Context 0,3
 
-Write-Host "==> Done! Ready for Stage 1 testing." -ForegroundColor Green
+Write-Host "==> Done! Ready for testing." -ForegroundColor Green
