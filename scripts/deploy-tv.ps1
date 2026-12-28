@@ -42,8 +42,13 @@ adb -s $Target shell pm grant $PackageName android.permission.RECORD_AUDIO
 adb -s $Target shell cmd appops set --user 0 $PackageName PROJECT_MEDIA allow
 adb -s $Target shell cmd appops set --user 0 $PackageName APP_AUTO_START allow
 
-Write-Host "==> Adding to TCL TGuard KillWhiteList..." -ForegroundColor Cyan
-adb -s $Target shell dumpsys activity service com.tcl.guard/.memorymanager.TGuardService --ma mKillWhiteList $PackageName
+Write-Host "==> Ensuring package is in TCL TGuard KillWhiteList..." -ForegroundColor Cyan
+$tguardDump = adb -s $Target shell dumpsys activity service com.tcl.guard/.memorymanager.TGuardService
+if ($tguardDump -match "KillWhiteList:\s+$PackageName(\s|$)") {
+    Write-Host "    Already whitelisted in TGuardService." -ForegroundColor DarkGray
+} else {
+    adb -s $Target shell dumpsys activity service com.tcl.guard/.memorymanager.TGuardService --ma mKillWhiteList $PackageName
+}
 
 Write-Host "==> Enabling AccessibilityService (cycling to clear crashed state)..." -ForegroundColor Cyan
 $existing = (adb -s $Target shell settings get secure enabled_accessibility_services).Trim()

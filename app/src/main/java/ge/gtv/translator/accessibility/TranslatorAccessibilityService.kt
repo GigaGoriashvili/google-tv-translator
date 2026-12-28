@@ -23,6 +23,8 @@ class TranslatorAccessibilityService : AccessibilityService() {
     companion object {
         const val ACTION_TOGGLE = "ge.gtv.translator.ACTION_TOGGLE"
         const val ACTION_STAGE1_PROBE = "ge.gtv.translator.ACTION_STAGE1_PROBE"
+        private const val TCL_KEYCODE_MENU = 4514
+        private const val SCAN_CODE_MENU = 139
         private const val LONG_PRESS_TIMEOUT_MS = 800L
     }
 
@@ -78,15 +80,21 @@ class TranslatorAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val pkg = event.packageName?.toString()
-            if (!pkg.isNullOrEmpty() && pkg != TranslatorBus.foregroundPackage.value) {
+            if (!pkg.isNullOrEmpty() && pkg != packageName && pkg != TranslatorBus.foregroundPackage.value) {
                 TranslatorBus.setForegroundPackage(pkg)
                 Log.i(LOG_TAG, "Foreground package: $pkg")
             }
         }
     }
 
+    private fun isMenuKey(event: KeyEvent): Boolean {
+        return event.keyCode == KeyEvent.KEYCODE_MENU ||
+            event.keyCode == TCL_KEYCODE_MENU ||
+            event.scanCode == SCAN_CODE_MENU
+    }
+
     override fun onKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode != KeyEvent.KEYCODE_MENU) {
+        if (!isMenuKey(event)) {
             return false
         }
 
@@ -98,7 +106,7 @@ class TranslatorAccessibilityService : AccessibilityService() {
         val heldMs = event.eventTime - event.downTime
         Log.i(
             LOG_TAG,
-            "KEY_MENU event action=$actionName repeat=${event.repeatCount} scan=${event.scanCode} " +
+            "KEY_MENU event action=$actionName keyCode=${event.keyCode} repeat=${event.repeatCount} scan=${event.scanCode} " +
                 "flags=0x${event.flags.toString(16)} isLongPress=${event.isLongPress} heldMs=$heldMs " +
                 "fg=${TranslatorBus.foregroundPackage.value}"
         )
