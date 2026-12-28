@@ -33,7 +33,8 @@ class LiveTranslationController(
         private const val PRE_ROLL_CHUNKS = 20 // 2.0 s of 100 ms chunks
         private const val TRANSLATING_SILENCE_RMS = 80.0
         private const val TRANSLATING_SILENCE_TIMEOUT_MS = 45_000L
-        private const val ARMED_INACTIVITY_TIMEOUT_MS = 90L * 60_000L
+        private const val ARMED_ACTIVITY_RMS = 140.0
+        const val ARMED_INACTIVITY_TIMEOUT_MS = 5L * 60_000L
         private const val ARMED_ACTIVE_LOG_CHUNKS = 10 // ~1 s when audio is non-silent
         private const val ARMED_SILENT_LOG_CHUNKS = 100 // ~10 s when silent
     }
@@ -103,7 +104,7 @@ class LiveTranslationController(
         audioCaptureEngine.start(projection, scope) { chunk ->
             handleCapturedChunk(chunk)
         }
-        Log.i(LOG_TAG, "State -> ARMED (VAD trigger=1800ms, silenceTimeout=45000ms)")
+        Log.i(LOG_TAG, "State -> ARMED (VAD trigger=1800ms, silenceTimeout=45000ms, armedIdleOff=300000ms)")
     }
 
     fun triggerSimulatedGoAway(): Boolean {
@@ -166,7 +167,14 @@ class LiveTranslationController(
                     }
                     preRollBuffer.addLast(chunk.pcm16Le)
 
-                    if (chunk.rms > 10.0) {
+                    val decision = vad.processChunk(
+                        rms = chunk.rms,
+                        speechBandRms = chunk.speechBandRms,
+                        speechBandRatio = chunk.speechBandRatio,
+                        zcr = chunk.zcr
+                    )
+
+                    if (decision.isSpeechFrame || chunk.rms >= ARMED_ACTIVITY_RMS) {
                         armedLastActivityMs = now
                     } else if (now - armedLastActivityMs >= ARMED_INACTIVITY_TIMEOUT_MS) {
                         shouldStopForInactivity = true
@@ -179,13 +187,6 @@ class LiveTranslationController(
                     windowSpeechRmsSum += chunk.speechBandRms
                     windowZcrSum += chunk.zcr
                     if (chunk.peak > windowPeak) windowPeak = chunk.peak
-
-                    val decision = vad.processChunk(
-                        rms = chunk.rms,
-                        speechBandRms = chunk.speechBandRms,
-                        speechBandRatio = chunk.speechBandRatio,
-                        zcr = chunk.zcr
-                    )
 
                     val logTarget = if (windowPeak > 0) ARMED_ACTIVE_LOG_CHUNKS else ARMED_SILENT_LOG_CHUNKS
                     if (windowChunks >= logTarget) {
@@ -274,7 +275,7 @@ class LiveTranslationController(
         }
 
         if (shouldStopForInactivity) {
-            Log.i(LOG_TAG, "ARMED inactivity timeout (90 min) -> stopping to OFF")
+            Log.i(LOG_TAG, "ARMED inactivity timeout (5 min) -> stopping to OFF")
             onRequestServiceStop(true)
             return
         }

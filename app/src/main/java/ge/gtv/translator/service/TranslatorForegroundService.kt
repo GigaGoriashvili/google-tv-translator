@@ -105,7 +105,11 @@ class TranslatorForegroundService : Service() {
             },
             onApiKeyMissing = { TranslatorBus.showOverlay(getString(R.string.status_api_key_missing)) },
             onConnectionError = { TranslatorBus.showOverlay(getString(R.string.status_connection_error)) },
-            onRequestServiceStop = { showDisabledOverlay -> handleStop(showDisabledOverlay) }
+            onRequestServiceStop = { showDisabledOverlay ->
+                serviceScope.launch(Dispatchers.Main.immediate) {
+                    handleStop(showDisabledOverlay)
+                }
+            }
         )
         ensureNotificationChannel()
     }
@@ -164,6 +168,12 @@ class TranslatorForegroundService : Service() {
                 proj.registerCallback(object : MediaProjection.Callback() {
                     override fun onStop() {
                         Log.i(LOG_TAG, "MediaProjection.Callback.onStop()")
+                        serviceScope.launch(Dispatchers.Main.immediate) {
+                            if (mediaProjection === proj) {
+                                Log.w(LOG_TAG, "MediaProjection revoked externally; stopping service to OFF")
+                                handleStop(showDisabledOverlay = false)
+                            }
+                        }
                     }
                 }, null)
             }
@@ -332,6 +342,7 @@ class TranslatorForegroundService : Service() {
             liveController.destroy()
         }
         tearDownEngines()
+        TranslatorBus.setState(TranslatorState.OFF)
         serviceScope.cancel()
         super.onDestroy()
     }

@@ -10,7 +10,7 @@ Powered by Google's **`gemini-4-live-translate`** over Gemini Live API (`v1beta`
 - **Smart ducking + Mute/Volume safety:** `AudioFocusRequest` uses `USAGE_ASSISTANCE_ACCESSIBILITY` (`AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`) to duck YouTube post-capture only when real audible Georgian PCM arrives; unducking is tied to `AudioTrack.playbackHeadPosition` (+1.5s silence). Playback uses `USAGE_MEDIA` with `ALLOW_CAPTURE_BY_NONE` + `excludeUid(myUid)` so remote Volume +/- and Mute work normally on TCL Android 11.
 - **One-button control:** Global `AccessibilityService` detects long-press (~0.8s) on `KEY_MENU` (`≡`, TCL `keyCode = 4514` / `scanCode = 139`) and displays a non-focusable `TYPE_ACCESSIBILITY_OVERLAY` status pill in Georgian.
 - **Ad handling (`AD_PAUSED`):** Calibrated geometric `640×360` `ImageReader` UI-layer detector scoped strictly to `com.google.android.youtube.tv` (overlay-pill excluded, `rootInActiveWindow` fallback, TCL `com.tcl.gamebar` ignored, 2-frame enter/exit hysteresis).
-- **Resilience (`v1.0.0`):** Seamless non-overlapping 60-minute `GoAway` WebSocket handoff (`HandoffAudioGate`), exponential backoff reconnect (`1s → 2s → 5s`, max 3), and R8-minified Release APK with 0 native `.so` libraries.
+- **Resilience (`v1.0.1`):** Seamless non-overlapping 60-minute `GoAway` WebSocket handoff (`HandoffAudioGate`), exponential backoff reconnect (`1s → 2s → 5s`, max 3), 5-minute `ARMED` inactivity auto-OFF (resets only on real speech/audio), `MediaProjection.onStop` / `onDestroy` state reset guards, and R8-minified Release APK with 0 native `.so` libraries.
 - **Lightweight footprint:** Pure Kotlin + Android Views (no Compose or ML bloat) targeting 2 GB RAM TVs (`armeabi-v7a`).
 
 ## Roadmap
@@ -33,7 +33,7 @@ Optionally, configure a custom release keystore in `local.properties` (`RELEASE_
 
 ## Build & Deploy
 
-> **TCL Google TV note:** `scripts/deploy-tv.ps1` automatically grants `APP_AUTO_START allow` (required for `TclAppBootManagerImpl` to bind `AccessibilityService`) and registers the package in `TGuardService`'s `mKillWhiteList` (non-destructive, keeps TCL RAM management enabled). After a full TV reboot, run `-VerifyOnly` to confirm whether `mKillWhiteList` persisted.
+> **TCL Google TV note (cold reboot verified):** `scripts/deploy-tv.ps1` grants `APP_AUTO_START allow` (required for `TclAppBootManagerImpl` to bind `AccessibilityService`) and adds the package to `TGuardService`'s `mKillWhiteList`. Verified after a full cold reboot: `PROJECT_MEDIA`, `RECORD_AUDIO`, `APP_AUTO_START`, `Doze whitelist`, and `AccessibilityService` binding all persist. `mKillWhiteList` is in-memory only and clears on reboot, so `TGuardService` can kill the process during boot memory pressure — however, Android automatically restarts and rebinds `AccessibilityService` within ~1s (idle PSS ~8.7 MB when `OFF`). Run `-VerifyOnly` anytime to inspect status.
 
 ```powershell
 # Run unit tests and build Debug + Release APKs

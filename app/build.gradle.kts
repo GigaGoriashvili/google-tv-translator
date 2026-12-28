@@ -34,8 +34,8 @@ android {
         applicationId = "ge.gtv.translator"
         minSdk = 29
         targetSdk = 30
-        versionCode = 4
-        versionName = "1.0.0"
+        versionCode = 5
+        versionName = "1.0.1"
 
         buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")
     }

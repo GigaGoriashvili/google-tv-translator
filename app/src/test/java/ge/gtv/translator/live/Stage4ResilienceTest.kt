@@ -71,6 +71,11 @@ class Stage4ResilienceTest {
     }
 
     @Test
+    fun armedInactivityTimeoutIsFiveMinutes() {
+        assertEquals(5L * 60_000L, LiveTranslationController.ARMED_INACTIVITY_TIMEOUT_MS)
+    }
+
+    @Test
     fun handoffAudioGateResetClearsState() {
         val gate = HandoffAudioGate()
         gate.beginDrain()
