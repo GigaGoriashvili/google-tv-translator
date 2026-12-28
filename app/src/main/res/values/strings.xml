@@ -11,6 +11,7 @@
     <string name="notif_title">TV ლაივ თარჯიმანი</string>
     <string name="notif_text_armed">მზადყოფნაშია (ARMED)</string>
     <string name="notif_text_translating">თარგმანი მიმდინარეობს (TRANSLATING)</string>
+    <string name="notif_text_ad_paused">რეკლამა (AD_PAUSED)</string>
     <string name="notif_text_probe">ეტაპი 1 დიაგნოსტიკა მიმდინარეობს</string>
     <string name="status_connection_error">კავშირის შეცდომა — სცადეთ ხელახლა</string>
     <string name="status_api_key_missing">API გასაღები არ არის შევსებული</string>

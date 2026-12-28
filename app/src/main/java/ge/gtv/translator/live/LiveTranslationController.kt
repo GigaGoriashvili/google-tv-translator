@@ -5,14 +5,18 @@ import android.os.SystemClock
 import android.util.Log
 import ge.gtv.translator.BuildConfig
 import ge.gtv.translator.audio.PlaybackAndDuckingEngine
+import ge.gtv.translator.capture.AdVisualDetector
 import ge.gtv.translator.capture.AudioCaptureEngine
+import ge.gtv.translator.capture.ScreenProbeEngine
 import ge.gtv.translator.core.LOG_TAG
+import ge.gtv.translator.core.TranslatorBus
 import ge.gtv.translator.core.TranslatorState
 import kotlinx.coroutines.CoroutineScope
 
 class LiveTranslationController(
     private val audioCaptureEngine: AudioCaptureEngine,
     private val playbackEngine: PlaybackAndDuckingEngine,
+    private val screenProbeEngine: ScreenProbeEngine,
     private val scope: CoroutineScope,
     private val onStateChanged: (TranslatorState) -> Unit,
     private val onApiKeyMissing: () -> Unit,
@@ -21,6 +25,8 @@ class LiveTranslationController(
 ) {
 
     companion object {
+        private const val YOUTUBE_TV_PACKAGE = "com.google.android.youtube.tv"
+        private const val AD_CHECK_AUDIO_WINDOW_MS = 1_500L
         private const val PRE_ROLL_CHUNKS = 20 // 2.0 s of 100 ms chunks
         private const val TRANSLATING_SILENCE_RMS = 80.0
         private const val TRANSLATING_SILENCE_TIMEOUT_MS = 45_000L
@@ -34,12 +40,16 @@ class LiveTranslationController(
     private val stateLock = Any()
     private val geminiClient = GeminiLiveTranslateClient()
     private val vad = SpeechVadDetector()
+    private val adDetector = AdVisualDetector()
     private val preRollBuffer = ArrayDeque<ByteArray>()
 
     @Volatile
     private var state: TranslatorState = TranslatorState.OFF
+    private var activeProjection: MediaProjection? = null
     private var armedLastActivityMs: Long = 0L
+    private var lastTranslatingAudioMs: Long = 0L
     private var translatingSilenceMs: Long = 0L
+    private var adPausedChunkCount: Int = 0
     private var reconnectCooldownUntilMs: Long = 0L
     private var consecutiveFailures: Int = 0
     private var sessionStartElapsedMs: Long = 0L
@@ -64,10 +74,14 @@ class LiveTranslationController(
 
         val now = SystemClock.elapsedRealtime()
         synchronized(stateLock) {
+            activeProjection = projection
             vad.reset()
+            adDetector.reset()
             preRollBuffer.clear()
             armedLastActivityMs = now
+            lastTranslatingAudioMs = 0L
             translatingSilenceMs = 0L
+            adPausedChunkCount = 0
             reconnectCooldownUntilMs = 0L
             consecutiveFailures = 0
             receivedSetupComplete = false
@@ -77,6 +91,8 @@ class LiveTranslationController(
             state = TranslatorState.ARMED
         }
 
+        // VirtualDisplay is only active during TRANSLATING and AD_PAUSED.
+        screenProbeEngine.stop()
         onStateChanged(TranslatorState.ARMED)
         audioCaptureEngine.start(projection, scope) { chunk ->
             handleCapturedChunk(chunk)
@@ -89,13 +105,18 @@ class LiveTranslationController(
         synchronized(stateLock) {
             prev = state
             state = TranslatorState.OFF
+            activeProjection = null
             vad.reset()
+            adDetector.reset()
             preRollBuffer.clear()
+            lastTranslatingAudioMs = 0L
             translatingSilenceMs = 0L
+            adPausedChunkCount = 0
             receivedSetupComplete = false
             firstAudioLogged = false
             resetWindowStatsLocked()
         }
+        screenProbeEngine.stop()
         geminiClient.closeImmediately("user_stop")
         playbackEngine.stopStreamingImmediately()
         audioCaptureEngine.stop()
@@ -113,7 +134,9 @@ class LiveTranslationController(
         var shouldStopForInactivity = false
         var stateChangedTo: TranslatorState? = null
         var connectPreRoll: List<ByteArray>? = null
+        var connectProjection: MediaProjection? = null
         var shouldGracefulExit = false
+        var shouldCheckForegroundExitAd = false
 
         synchronized(stateLock) {
             val now = SystemClock.elapsedRealtime()
@@ -170,8 +193,11 @@ class LiveTranslationController(
 
                     if (decision.triggered) {
                         connectPreRoll = preRollBuffer.toList()
+                        connectProjection = activeProjection
                         preRollBuffer.clear()
                         vad.reset()
+                        adDetector.reset()
+                        lastTranslatingAudioMs = now
                         translatingSilenceMs = 0L
                         sessionStartElapsedMs = now
                         receivedSetupComplete = false
@@ -186,6 +212,9 @@ class LiveTranslationController(
                 TranslatorState.TRANSLATING -> {
                     geminiClient.sendAudioChunk(chunk.pcm16Le)
                     val hasInputAudio = chunk.rms >= TRANSLATING_SILENCE_RMS
+                    if (hasInputAudio) {
+                        lastTranslatingAudioMs = now
+                    }
                     val hasOutputAudio = playbackEngine.isActivelyDuckedOrPlaying()
                     if (hasInputAudio || hasOutputAudio) {
                         translatingSilenceMs = 0L
@@ -194,6 +223,7 @@ class LiveTranslationController(
                         if (translatingSilenceMs >= TRANSLATING_SILENCE_TIMEOUT_MS) {
                             shouldGracefulExit = true
                             vad.reset()
+                            adDetector.reset()
                             preRollBuffer.clear()
                             armedLastActivityMs = now
                             state = TranslatorState.ARMED
@@ -202,8 +232,23 @@ class LiveTranslationController(
                     }
                 }
 
-                TranslatorState.OFF, TranslatorState.AD_PAUSED -> Unit
+                TranslatorState.AD_PAUSED -> {
+                    adPausedChunkCount++
+                    if (adPausedChunkCount >= 10) {
+                        adPausedChunkCount = 0
+                        shouldCheckForegroundExitAd = true
+                    }
+                }
+
+                TranslatorState.OFF -> Unit
             }
+        }
+
+        if (shouldCheckForegroundExitAd) {
+            if (TranslatorBus.resolveForegroundPackage() != YOUTUBE_TV_PACKAGE) {
+                exitAdPausedToArmed("left_youtube_tv")
+            }
+            return
         }
 
         if (shouldStopForInactivity) {
@@ -214,6 +259,7 @@ class LiveTranslationController(
 
         if (shouldGracefulExit) {
             Log.i(LOG_TAG, "TRANSLATING silence timeout (45s) -> returning to ARMED")
+            screenProbeEngine.stop()
             geminiClient.closeGracefully("silence_timeout_45s")
             playbackEngine.stopStreamingImmediately()
             stateChangedTo?.let(onStateChanged)
@@ -224,8 +270,110 @@ class LiveTranslationController(
         if (preRoll != null) {
             Log.i(LOG_TAG, "State ARMED -> TRANSLATING (opening Gemini Live Translate session, preRoll=${preRoll.size})")
             stateChangedTo?.let(onStateChanged)
+            connectProjection?.let { proj ->
+                screenProbeEngine.start(
+                    projection = proj,
+                    scope = scope,
+                    shouldAnalyze = { shouldAnalyzeAdFrame() },
+                    verboseLog = false,
+                    onMetrics = { metrics -> handleScreenFrame(metrics) }
+                )
+            }
             playbackEngine.startStreamingSession(scope)
             geminiClient.connect(BuildConfig.GEMINI_API_KEY, preRoll, createWsListener())
+        }
+    }
+
+    private fun shouldAnalyzeAdFrame(): Boolean {
+        val fgPkg = TranslatorBus.resolveForegroundPackage()
+        if (fgPkg != YOUTUBE_TV_PACKAGE) {
+            if (state == TranslatorState.AD_PAUSED) {
+                exitAdPausedToArmed("left_youtube_tv")
+            }
+            return false
+        }
+        return synchronized(stateLock) {
+            when (state) {
+                // In AD_PAUSED, always inspect UI layer continuously (even during silent ad tails).
+                TranslatorState.AD_PAUSED -> true
+                TranslatorState.TRANSLATING -> (SystemClock.elapsedRealtime() - lastTranslatingAudioMs) <= AD_CHECK_AUDIO_WINDOW_MS
+                else -> false
+            }
+        }
+    }
+
+    private fun handleScreenFrame(metrics: ScreenProbeEngine.FrameMetrics) {
+        val fgPkg = TranslatorBus.resolveForegroundPackage()
+        if (fgPkg != YOUTUBE_TV_PACKAGE) {
+            if (state == TranslatorState.AD_PAUSED) {
+                exitAdPausedToArmed("left_youtube_tv")
+            } else {
+                synchronized(stateLock) {
+                    adDetector.reset()
+                }
+            }
+            return
+        }
+
+        var enterAdPaused = false
+        var exitAdPaused = false
+        synchronized(stateLock) {
+            if (state != TranslatorState.TRANSLATING && state != TranslatorState.AD_PAUSED) {
+                return
+            }
+            val decision = adDetector.processMetrics(metrics)
+            if (state == TranslatorState.TRANSLATING && decision.isAdActive) {
+                state = TranslatorState.AD_PAUSED
+                adPausedChunkCount = 0
+                enterAdPaused = true
+            } else if (state == TranslatorState.AD_PAUSED && !decision.isAdActive) {
+                state = TranslatorState.ARMED
+                vad.reset()
+                adDetector.reset()
+                preRollBuffer.clear()
+                armedLastActivityMs = SystemClock.elapsedRealtime()
+                exitAdPaused = true
+            }
+        }
+
+        if (enterAdPaused) {
+            Log.i(
+                LOG_TAG,
+                "State TRANSLATING -> AD_PAUSED (YouTube ad detected: " +
+                    "top=${"%.1f".format(metrics.topBlackPct)}% " +
+                    "prog=${"%.1f".format(metrics.progressBlackPct)}% " +
+                    "botEdge=${"%.1f".format(metrics.bottomEdgeBlackPct)}% " +
+                    "botCtr=${"%.1f".format(metrics.bottomCenterBlackPct)}% " +
+                    "botL=${metrics.bottomLeftBrightCount}/y${metrics.bottomLeftYellowCount} " +
+                    "botR=${metrics.bottomRightBrightCount}/y${metrics.bottomRightYellowCount})"
+            )
+            geminiClient.closeImmediately("youtube_ad_detected")
+            playbackEngine.stopStreamingImmediately()
+            onStateChanged(TranslatorState.AD_PAUSED)
+        } else if (exitAdPaused) {
+            Log.i(LOG_TAG, "State AD_PAUSED -> ARMED (YouTube ad finished)")
+            screenProbeEngine.stop()
+            onStateChanged(TranslatorState.ARMED)
+        }
+    }
+
+    private fun exitAdPausedToArmed(reason: String) {
+        val transitioned = synchronized(stateLock) {
+            if (state != TranslatorState.AD_PAUSED) {
+                false
+            } else {
+                state = TranslatorState.ARMED
+                vad.reset()
+                adDetector.reset()
+                preRollBuffer.clear()
+                armedLastActivityMs = SystemClock.elapsedRealtime()
+                true
+            }
+        }
+        if (transitioned) {
+            Log.i(LOG_TAG, "State AD_PAUSED -> ARMED ($reason)")
+            screenProbeEngine.stop()
+            onStateChanged(TranslatorState.ARMED)
         }
     }
 
@@ -297,12 +445,16 @@ class LiveTranslationController(
                         reconnectCooldownUntilMs = SystemClock.elapsedRealtime() + RECONNECT_COOLDOWN_MS
                         armedLastActivityMs = SystemClock.elapsedRealtime()
                         vad.reset()
+                        adDetector.reset()
                         preRollBuffer.clear()
                         backToArmed = true
                     }
                 }
 
                 playbackEngine.stopStreamingImmediately()
+                if (fatalError || backToArmed) {
+                    screenProbeEngine.stop()
+                }
 
                 if (fatalError) {
                     Log.e(

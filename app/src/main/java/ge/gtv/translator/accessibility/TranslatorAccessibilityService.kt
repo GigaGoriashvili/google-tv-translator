@@ -26,6 +26,11 @@ class TranslatorAccessibilityService : AccessibilityService() {
         private const val TCL_KEYCODE_MENU = 4514
         private const val SCAN_CODE_MENU = 139
         private const val LONG_PRESS_TIMEOUT_MS = 800L
+        private val IGNORED_TRANSIENT_PACKAGES = setOf(
+            "android",
+            "com.android.systemui",
+            "com.tcl.gamebar"
+        )
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -67,6 +72,7 @@ class TranslatorAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         overlayManager = StatusOverlayManager(this)
         TranslatorBus.onShowOverlay = { msg -> overlayManager?.show(msg) }
+        TranslatorBus.onQueryForegroundPackage = { queryRootPackageName() }
         TranslatorBus.setAccessibilityBound(true)
 
         val filter = IntentFilter().apply {
@@ -74,13 +80,36 @@ class TranslatorAccessibilityService : AccessibilityService() {
             addAction(ACTION_STAGE1_PROBE)
         }
         ContextCompat.registerReceiver(this, commandReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        queryRootPackageName()
         Log.i(LOG_TAG, "AccessibilityService connected; overlay & receivers ready")
+    }
+
+    private fun queryRootPackageName(): String? {
+        return try {
+            val pkg = rootInActiveWindow?.packageName?.toString()
+            if (!pkg.isNullOrEmpty() && pkg != packageName && pkg !in IGNORED_TRANSIENT_PACKAGES) {
+                if (pkg != TranslatorBus.foregroundPackage.value) {
+                    TranslatorBus.setForegroundPackage(pkg)
+                    Log.i(LOG_TAG, "Foreground package (rootInActiveWindow): $pkg")
+                }
+                pkg
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "Failed to query rootInActiveWindow: ${e.message}")
+            null
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val pkg = event.packageName?.toString()
-            if (!pkg.isNullOrEmpty() && pkg != packageName && pkg != TranslatorBus.foregroundPackage.value) {
+            if (!pkg.isNullOrEmpty() &&
+                pkg != packageName &&
+                pkg !in IGNORED_TRANSIENT_PACKAGES &&
+                pkg != TranslatorBus.foregroundPackage.value
+            ) {
                 TranslatorBus.setForegroundPackage(pkg)
                 Log.i(LOG_TAG, "Foreground package: $pkg")
             }
@@ -167,6 +196,7 @@ class TranslatorAccessibilityService : AccessibilityService() {
         } catch (_: IllegalArgumentException) {
         }
         TranslatorBus.onShowOverlay = null
+        TranslatorBus.onQueryForegroundPackage = null
         TranslatorBus.setAccessibilityBound(false)
         overlayManager?.release()
         overlayManager = null

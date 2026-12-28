@@ -30,6 +30,9 @@ object TranslatorBus {
     var onForegroundServiceReady: (() -> Unit)? = null
 
     @Volatile
+    var onQueryForegroundPackage: (() -> String?)? = null
+
+    @Volatile
     var projectionRequestStartElapsedMs: Long = 0L
 
     fun setState(newState: TranslatorState) {
@@ -38,6 +41,12 @@ object TranslatorBus {
 
     fun setForegroundPackage(pkg: String?) {
         _foregroundPackage.value = pkg
+    }
+
+    fun resolveForegroundPackage(): String? {
+        val queried = onQueryForegroundPackage?.invoke()
+        if (!queried.isNullOrEmpty()) return queried
+        return _foregroundPackage.value
     }
 
     fun setAccessibilityBound(bound: Boolean) {

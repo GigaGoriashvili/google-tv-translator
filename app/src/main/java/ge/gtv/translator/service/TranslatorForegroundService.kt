@@ -87,6 +87,7 @@ class TranslatorForegroundService : Service() {
         liveController = LiveTranslationController(
             audioCaptureEngine = audioCaptureEngine,
             playbackEngine = playbackEngine,
+            screenProbeEngine = screenProbeEngine,
             scope = serviceScope,
             onStateChanged = { newState ->
                 TranslatorBus.setState(newState)
@@ -175,6 +176,7 @@ class TranslatorForegroundService : Service() {
     private fun updateNotificationForState(state: TranslatorState) {
         val text = when (state) {
             TranslatorState.TRANSLATING -> getString(R.string.notif_text_translating)
+            TranslatorState.AD_PAUSED -> getString(R.string.notif_text_ad_paused)
             else -> getString(R.string.notif_text_armed)
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
