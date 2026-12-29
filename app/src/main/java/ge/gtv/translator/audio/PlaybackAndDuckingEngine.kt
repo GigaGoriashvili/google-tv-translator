@@ -36,7 +36,7 @@ class PlaybackAndDuckingEngine(context: Context) {
         private const val TONE_UNDUCK_SILENCE_MS = 1_200L
         private const val STREAM_UNDUCK_SILENCE_MS = 1_500L
         private const val UNDUCK_POLL_MS = 100L
-        private const val AUDIBLE_PEAK_THRESHOLD = 32
+        private const val AUDIBLE_PEAK_THRESHOLD = 180
 
         fun hasAudiblePcm16(pcmBytes: ByteArray, peakThreshold: Int = AUDIBLE_PEAK_THRESHOLD): Boolean {
             var i = 0
@@ -231,6 +231,9 @@ class PlaybackAndDuckingEngine(context: Context) {
 
         writerJob = scope.launch(Dispatchers.IO) {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            val outputAgc = OutputAgcProcessor(sampleRateHz = OUTPUT_SAMPLE_RATE_HZ)
+            var lastTrackRef: AudioTrack? = null
+            var phraseChunkIndex = 0
             try {
                 for (packet in channel) {
                     if (!isActive || streamingSessionId.get() != mySessionId) break
@@ -242,8 +245,26 @@ class PlaybackAndDuckingEngine(context: Context) {
                         continue
                     }
 
+                    if (track !== lastTrackRef) {
+                        lastTrackRef = track
+                        outputAgc.reset()
+                        phraseChunkIndex = 0
+                    }
+
+                    val processed = outputAgc.processPcm16Le(packet.bytes)
+                    if (packet.audible || processed.speechDetected) {
+                        phraseChunkIndex++
+                        if (phraseChunkIndex <= 10 || phraseChunkIndex % 50 == 0) {
+                            Log.i(
+                                LOG_TAG,
+                                "OutputAGC[#$phraseChunkIndex]: rawRms=${"%.0f".format(processed.rawRms)} -> outRms=${"%.0f".format(processed.outRms)} " +
+                                    "gain=${"%.2f".format(processed.appliedGain)}x rawPeak=${processed.rawPeak} outPeak=${processed.outPeak}"
+                            )
+                        }
+                    }
+
                     val wroteBytes = try {
-                        track.write(packet.bytes, 0, packet.bytes.size, AudioTrack.WRITE_BLOCKING)
+                        track.write(processed.pcm16Le, 0, processed.pcm16Le.size, AudioTrack.WRITE_BLOCKING)
                     } catch (e: Exception) {
                         Log.w(LOG_TAG, "Streaming AudioTrack.write failed: ${e.message}")
                         -1

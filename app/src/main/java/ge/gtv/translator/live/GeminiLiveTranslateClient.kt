@@ -361,7 +361,7 @@ class GeminiLiveTranslateClient(
                         "translationConfig",
                         JSONObject()
                             .put("targetLanguageCode", TARGET_LANGUAGE_CODE)
-                            .put("echoTargetLanguage", false)
+                            .put("echoTargetLanguage", true)
                     )
             )
             .put("outputAudioTranscription", JSONObject())
